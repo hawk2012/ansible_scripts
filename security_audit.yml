@@ -1,0 +1,164 @@
+---
+- name: Security audit and hardening tasks
+  hosts: all
+  become: yes
+  vars:
+    check_ssh_config: "{{ check_ssh_config | default(true) }}"
+    check_users: "{{ check_users | default(true) }}"
+    check_sudoers: "{{ check_sudoers | default(true) }}"
+    check_firewall: "{{ check_firewall | default(true) }}"
+    check_cron: "{{ check_cron | default(true) }}"
+
+  tasks:
+    - name: Gather system facts
+      setup:
+
+    - name: Check SSH configuration
+      block:
+        - name: Get SSH daemon configuration
+          shell: grep -E "^(Port|PermitRootLogin|PasswordAuthentication|PubkeyAuthentication|MaxAuthTries|ClientAliveInterval|ClientAliveCountMax|LoginGraceTime|MaxStartups|Banner)" /etc/ssh/sshd_config || echo "No specific settings found"
+          register: ssh_config
+          ignore_errors: yes
+
+        - name: Display SSH configuration
+          debug:
+            msg: "SSH Configuration: {{ ssh_config.stdout_lines }}"
+
+        - name: Check for weak SSH settings
+          shell: |
+            if grep -q "^PermitRootLogin yes" /etc/ssh/sshd_config 2>/dev/null; then
+              echo "WARNING: Root login via SSH is enabled"
+            fi
+            if grep -q "^PasswordAuthentication yes" /etc/ssh/sshd_config 2>/dev/null; then
+              echo "WARNING: Password authentication is enabled"
+            fi
+            if ! grep -q "^PubkeyAuthentication yes" /etc/ssh/sshd_config 2>/dev/null; then
+              echo "WARNING: Public key authentication is disabled"
+            fi
+          register: ssh_security_check
+          ignore_errors: yes
+
+        - name: Display SSH security warnings
+          debug:
+            msg: "{{ ssh_security_check.stdout_lines }}"
+          when: ssh_security_check.stdout_lines | length > 0
+      when: check_ssh_config|bool
+
+    - name: Check system users and groups
+      block:
+        - name: Get list of users with login shells
+          shell: "awk -F: '$(NF) ~ /\/(bash|sh|zsh|ksh|csh|tcsh)$/ { print $1\":\"$3\":\"$6 }' /etc/passwd"
+          register: users_with_shells
+
+        - name: Display users with login shells
+          debug:
+            msg: "Users with login shells: {{ users_with_shells.stdout_lines }}"
+
+        - name: Find users with UID 0 (other than root)
+          shell: "awk -F: '$3 == 0 && $1 != \"root\" {print}' /etc/passwd"
+          register: uid_zero_users
+          ignore_errors: yes
+
+        - name: Report if any users with UID 0 found
+          debug:
+            msg: "WARNING: Non-root user with UID 0 found: {{ uid_zero_users.stdout }}"
+          when: uid_zero_users.stdout | length > 0
+      when: check_users|bool
+
+    - name: Check sudoers configuration
+      block:
+        - name: Find sudoers files
+          find:
+            paths: ["/etc/sudoers.d"]
+            patterns: "*"
+          register: sudoers_files
+
+        - name: Check for insecure sudoers entries
+          shell: |
+            cat /etc/sudoers {{ sudoers_files.files | map(attribute='path') | join(' ') }} 2>/dev/null | grep -v '^#' | grep -v '^$' | grep -E "(ALL|NOPASSWD)" | grep -v "^root"
+          register: insecure_sudoers
+          ignore_errors: yes
+
+        - name: Display potentially insecure sudoers entries
+          debug:
+            msg: "Potentially insecure sudoers entries: {{ insecure_sudoers.stdout_lines }}"
+          when: insecure_sudoers.stdout_lines | length > 0
+      when: check_sudoers|bool and ansible_pkg_mgr != "pacman"
+
+    - name: Check firewall status
+      block:
+        - name: Check if iptables is active
+          shell: systemctl is-active iptables 2>/dev/null || echo "inactive"
+          register: iptables_status
+          ignore_errors: yes
+
+        - name: Check if ufw is active
+          shell: ufw status 2>/dev/null || echo "ufw not installed"
+          register: ufw_status
+          ignore_errors: yes
+
+        - name: Check if firewalld is active
+          shell: systemctl is-active firewalld 2>/dev/null || echo "inactive"
+          register: firewalld_status
+          ignore_errors: yes
+
+        - name: Display firewall status
+          debug:
+            msg:
+              - "iptables: {{ iptables_status.stdout }}"
+              - "ufw: {{ ufw_status.stdout }}"
+              - "firewalld: {{ firewalld_status.stdout }}"
+      when: check_firewall|bool
+
+    - name: Check cron jobs
+      block:
+        - name: Find system-wide cron jobs
+          shell: "cat /etc/crontab 2>/dev/null || echo 'No crontab found'"
+          register: system_crontab
+
+        - name: Find cron.d entries
+          find:
+            paths: ["/etc/cron.d"]
+            patterns: "*"
+          register: cron_d_files
+
+        - name: Display system cron jobs
+          debug:
+            msg:
+              - "System crontab: {{ system_crontab.stdout }}"
+              - "Cron.d files: {{ cron_d_files.files | map(attribute='path') | list }}"
+
+        - name: Find user cron jobs
+          shell: "for user in $(cut -f1 -d: /etc/passwd); do crontab -l -u $user 2>/dev/null && echo \"For user: $user\"; done || echo 'No user cron jobs found'"
+          register: user_crontab
+          ignore_errors: yes
+
+        - name: Display user cron jobs
+          debug:
+            msg: "User cron jobs: {{ user_crontab.stdout_lines }}"
+      when: check_cron|bool
+
+    - name: Check for world-writable files in system directories
+      shell: find /tmp /var/tmp /dev/shm -type f -perm -0002 -ls 2>/dev/null | head -20
+      register: world_writable_files
+      ignore_errors: yes
+
+    - name: Display world-writable files
+      debug:
+        msg: "World-writable files found: {{ world_writable_files.stdout_lines }}"
+      when: world_writable_files.stdout_lines | length > 0
+
+    - name: Check for listening ports
+      shell: ss -tuln | grep LISTEN
+      register: listening_ports
+
+    - name: Display listening ports
+      debug:
+        msg: "Listening ports: {{ listening_ports.stdout_lines }}"
+
+    - name: Security audit summary
+      debug:
+        msg:
+          - "Security audit completed on {{ ansible_hostname }}"
+          - "Distribution: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Kernel: {{ ansible_kernel }}"

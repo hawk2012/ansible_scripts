@@ -1,0 +1,76 @@
+---
+- name: Service management and monitoring tasks
+  hosts: all
+  become: yes
+  vars:
+    service_name: "{{ service_name | default(omit) }}"
+    service_action: "{{ service_action | default('status') }}"
+    service_state: "{{ service_state | default('started') }}"
+    monitor_services: "{{ monitor_services | default(['ssh', 'nginx', 'apache2', 'httpd', 'docker', 'firewalld']) }}"
+
+  tasks:
+    - name: Gather service facts
+      service_facts:
+
+    - name: List all services status
+      debug:
+        msg: "Service {{ item }} is {{ ansible_facts.services[item].state if ansible_facts.services[item] is defined else 'unknown' }}"
+      loop: "{{ monitor_services }}"
+      when: ansible_facts.services[item] is defined
+
+    - name: Perform action on specific service
+      systemd:
+        name: "{{ service_name }}"
+        state: "{{ service_state }}"
+        enabled: yes
+        daemon_reload: yes
+      when: service_name is defined and service_name != ""
+      notify: check_service_status
+
+    - name: Check service status if service_name provided
+      debug:
+        msg: "Service {{ service_name }} status: {{ ansible_facts.services[service_name].state if ansible_facts.services[service_name] is defined else 'not found' }}"
+      when: service_name is defined and service_name != "" and ansible_facts.services[service_name] is defined
+
+    - name: Enable critical services
+      systemd:
+        name: "{{ item }}"
+        enabled: yes
+        state: started
+      loop: "{{ monitor_services }}"
+      when: 
+        - service_name is not defined or service_name == ""
+        - ansible_facts.services[item] is defined
+
+    - name: Restart services that are not running
+      systemd:
+        name: "{{ item }}"
+        state: started
+      loop: "{{ monitor_services }}"
+      when:
+        - service_name is not defined or service_name == ""
+        - ansible_facts.services[item] is defined
+        - ansible_facts.services[item].state != "running"
+
+    - name: Monitor service logs for errors
+      shell: |
+        if command -v journalctl; then
+          journalctl -u {{ item }} --since "1 hour ago" --no-pager | grep -i "error\|fail\|critical" | tail -10
+        else
+          # Fallback to system logs
+          grep -i "error\|fail\|critical" /var/log/{{ item }}.log 2>/dev/null | tail -10 || true
+        fi
+      register: service_logs
+      loop: "{{ monitor_services }}"
+      when: ansible_facts.services[item] is defined
+      ignore_errors: yes
+
+    - name: Display service log errors
+      debug:
+        msg: "Errors in {{ item.item }} logs: {{ item.stdout_lines }}"
+      loop: "{{ service_logs.results }}"
+      when: item.stdout_lines | length > 0
+
+  handlers:
+    - name: check_service_status
+      service_facts:
