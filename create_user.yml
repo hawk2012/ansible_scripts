@@ -3,17 +3,45 @@
   hosts: all
   become: yes
   vars:
-    username: "{{ lookup('env', 'ANSIBLE_USERNAME') }}"
+    username: "{{ lookup('env', 'ANSIBLE_USERNAME') | default(omit) }}"
     password: "{{ lookup('password', '/dev/null length=15 chars=ascii_letters,digits') }}"
+    # Allow override via command line
+    user_shell: "{{ user_shell | default('/bin/bash') }}"
+    user_groups: "{{ user_groups | default('wheel') }}"
+    create_home: "{{ create_home | default(true) }}"
 
   tasks:
+    - name: Validate username parameter
+      fail:
+        msg: "Username must be provided via ANSIBLE_USERNAME environment variable or user_name variable"
+      when: username is not defined or username == ""
+
+    - name: Check if user already exists
+      getent:
+        database: passwd
+        key: "{{ username }}"
+        fail_key: false
+      register: user_check
+
     - name: Create user with random password
       user:
         name: "{{ username }}"
         password: "{{ password | password_hash('sha512') }}"
-        groups: wheel
+        groups: "{{ user_groups }}"
         append: yes
+        shell: "{{ user_shell }}"
+        create_home: "{{ create_home }}"
+      when: user_check.ansible_facts.getent_passwd.get(username) is not defined
+
+    - name: Update user if already exists
+      user:
+        name: "{{ username }}"
+        groups: "{{ user_groups }}"
+        append: yes
+        shell: "{{ user_shell }}"
+      when: user_check.ansible_facts.getent_passwd.get(username) is defined
 
     - name: Display generated password
       debug:
         msg: "Password for user {{ username }} is {{ password }}"
+      when: user_check.ansible_facts.getent_passwd.get(username) is not defined

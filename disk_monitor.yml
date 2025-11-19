@@ -1,0 +1,84 @@
+---
+- name: Monitor disk usage and cleanup tasks
+  hosts: all
+  become: yes
+  vars:
+    critical_threshold: "{{ critical_threshold | default(90) }}"
+    warning_threshold: "{{ warning_threshold | default(80) }}"
+    cleanup_enabled: "{{ cleanup_enabled | default(false) }}"
+    temp_dirs:
+      - /tmp
+      - /var/tmp
+      - /home/*/tmp
+
+  tasks:
+    - name: Get disk usage information
+      shell: df -h --output=target,size,used,pcent | tail -n +2
+      register: disk_usage_raw
+
+    - name: Parse disk usage
+      set_fact:
+        disk_usage: >-
+          {{
+            disk_usage_raw.stdout_lines | map('split') | list | selectattr(0, 'match', '^/') | list | map('zip', ['mountpoint', 'size', 'used', 'percentage']) | map('map', 'first') | list | map('items') | map('list') | map('map', 'join', '=') | map('join', ' ') | map('split', ' ') | map('join', ' | ') | list
+          }}
+
+    - name: Display disk usage
+      debug:
+        msg: "{{ disk_usage }}"
+        
+    - name: Check for critical disk usage
+      fail:
+        msg: "CRITICAL: Disk usage is above {{ critical_threshold }}% on {{ item.split(' | ')[0] }}"
+      when: 
+        - (item.split(' | ')[3].replace('%', '') | int) >= critical_threshold
+        - item.split(' | ')[0] != 'none'
+      loop: "{{ disk_usage }}"
+      ignore_errors: yes
+
+    - name: Report warning disk usage
+      debug:
+        msg: "WARNING: Disk usage is above {{ warning_threshold }}% on {{ item.split(' | ')[0] }}"
+      when: 
+        - (item.split(' | ')[3].replace('%', '') | int) >= warning_threshold
+        - (item.split(' | ')[3].replace('%', '') | int) < critical_threshold
+        - item.split(' | ')[0] != 'none'
+      loop: "{{ disk_usage }}"
+
+    - name: Find large files (larger than 100MB)
+      find:
+        paths: ["/"]
+        recurse: yes
+        size: "100M"
+        depth: 5
+      register: large_files
+      failed_when: false
+
+    - name: Display large files found
+      debug:
+        msg: "Found large file: {{ item.path }} ({{ (item.size / 1024 / 1024) | int }} MB)"
+      loop: "{{ large_files.files }}"
+      when: large_files.files is defined
+
+    - name: Clean temporary directories
+      shell: |
+        find {{ item }} -type f -atime +7 -delete 2>/dev/null || true
+        find {{ item }} -type d -empty -delete 2>/dev/null || true
+      loop: "{{ temp_dirs }}"
+      when: cleanup_enabled|bool
+      ignore_errors: yes
+
+    - name: Clean package manager cache
+      shell: |
+        if command -v apt-get; then
+          apt-get autoclean
+          apt-get autoremove -y
+        elif command -v yum; then
+          yum clean all
+          yum autoremove -y
+        elif command -v dnf; then
+          dnf clean all
+          dnf autoremove -y
+        fi
+      when: cleanup_enabled|bool
+      ignore_errors: yes

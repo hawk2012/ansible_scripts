@@ -1,0 +1,74 @@
+---
+- name: System update and maintenance tasks
+  hosts: all
+  become: yes
+  vars:
+    update_packages: "{{ update_packages | default(true) }}"
+    clean_packages: "{{ clean_packages | default(false) }}"
+    reboot_required: "{{ reboot_required | default(false) }}"
+    security_only: "{{ security_only | default(false) }}"
+
+  tasks:
+    - name: Gather system facts
+      setup:
+
+    - name: Update package cache (apt)
+      apt:
+        update_cache: yes
+      when: ansible_pkg_mgr == "apt"
+      notify: reboot_if_needed
+
+    - name: Update packages (apt)
+      apt:
+        upgrade: "{{ 'security' if security_only else 'dist' }}"
+        update_cache: yes
+      when: ansible_pkg_mgr == "apt" and update_packages|bool
+      notify: reboot_if_needed
+
+    - name: Update packages (yum/dnf)
+      yum:
+        name: "*"
+        state: latest
+        security: "{{ security_only }}"
+      when: ansible_pkg_mgr in ["yum", "dnf"]
+      notify: reboot_if_needed
+
+    - name: Clean package cache (apt)
+      apt:
+        autoclean: yes
+        autoremove: yes
+      when: ansible_pkg_mgr == "apt" and clean_packages|bool
+
+    - name: Clean package cache (yum/dnf)
+      shell: |
+        yum clean all
+        yum autoremove -y
+      when: ansible_pkg_mgr in ["yum", "dnf"] and clean_packages|bool
+
+    - name: Check if reboot is required
+      stat:
+        path: /var/run/reboot-required
+      register: reboot_required_file
+      when: ansible_pkg_mgr == "apt"
+
+    - name: Reboot system if required
+      reboot:
+        reboot_timeout: 300
+      when: 
+        - reboot_required_file.stat.exists is defined
+        - reboot_required_file.stat.exists
+        - reboot_required|bool
+
+    - name: Display system information
+      debug:
+        msg:
+          - "System: {{ ansible_distribution }} {{ ansible_distribution_version }}"
+          - "Kernel: {{ ansible_kernel }}"
+          - "Architecture: {{ ansible_architecture }}"
+          - "Uptime: {{ ansible_uptime_seconds }} seconds"
+
+  handlers:
+    - name: reboot_if_needed
+      reboot:
+        reboot_timeout: 300
+      when: reboot_required|bool
